@@ -301,6 +301,11 @@ class _BaseExamplesIterable:
     def load_state_dict(self, state_dict: dict) -> dict:
         def _inner_load_state_dict(state, new_state):
             if new_state is not None and isinstance(state, dict):
+                if new_state.get("type") == "StepExamplesIterable" and state.get("type") != "StepExamplesIterable":
+                    raise ValueError(
+                        "The checkpoint splits examples at a different point in the dataset pipeline. "
+                        "If you called skip() or take() after split_dataset_by_node(), restart from the beginning of the epoch."
+                    )
                 for key in new_state:
                     state[key] = _inner_load_state_dict(state[key], new_state[key])
                 return state
@@ -3105,7 +3110,8 @@ class IterableDataset(DatasetInfoMixin):
                     f"Cannot iterate with strategy='shards': the dataset now has num_shards={ex_iterable.num_shards}, "
                     f"which is lower than world_size={world_size}, so some nodes would not be assigned any shard."
                 )
-            if strategy == "shards" or (strategy == "auto" and ex_iterable.num_shards % world_size == 0):
+            split_by_shards = strategy == "shards" or (strategy == "auto" and ex_iterable.num_shards % world_size == 0)
+            if split_by_shards:
                 if self._is_main_process():
                     num_shards_per_node = ex_iterable.num_shards // world_size
                     plural = "s" if num_shards_per_node > 1 else ""
@@ -3129,7 +3135,24 @@ class IterableDataset(DatasetInfoMixin):
                             f"You can do that by using a dataset with number of shards that is a factor of world_size={world_size}. "
                             f"The current dataset has {ex_iterable.num_shards} which is not a factor of {world_size}"
                         )
-                ex_iterable = StepExamplesIterable(ex_iterable, step=world_size, offset=rank)
+
+            # skip() and take() called after the split count this rank's examples. Any further
+            # sharding splits that count across the rank's DataLoader workers.
+            first_local_slice = None
+            node = ex_iterable
+            while hasattr(node, "ex_iterable"):
+                if isinstance(node, (SkipExamplesIterable, TakeExamplesIterable)) and not node.split_when_sharding:
+                    first_local_slice = node
+                    node.split_when_sharding = True
+                node = node.ex_iterable
+            if not split_by_shards:
+                # Insert the step just before the first rank-local slice on this iteration's copy.
+                if first_local_slice is None:
+                    ex_iterable = StepExamplesIterable(ex_iterable, step=world_size, offset=rank)
+                else:
+                    first_local_slice.ex_iterable = StepExamplesIterable(
+                        first_local_slice.ex_iterable, step=world_size, offset=rank
+                    )
 
         if ex_iterable.iter_arrow:
             ex_iterable = RebatchedArrowExamplesIterable(

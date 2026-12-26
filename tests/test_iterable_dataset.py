@@ -3457,8 +3457,9 @@ def test_iterable_dataset_skip_or_take_after_shuffle(method, after_shuffle, coun
 @pytest.mark.parametrize("method", ["skip", "take"])
 @pytest.mark.parametrize("after_split_by_node", [False, True])
 @pytest.mark.parametrize("count", [2, 5, 11])
-def test_iterable_dataset_skip_or_take_after_split_by_node(method, after_split_by_node, count):
-    n, num_shards = 3, 10
+@pytest.mark.parametrize("num_shards", [9, 10])  # split by examples or by shards
+def test_iterable_dataset_skip_or_take_after_split_by_node(method, after_split_by_node, count, num_shards):
+    n = 3
     rank, world_size = 1, 2
     ex_iterable = ExamplesIterable(
         generate_examples_fn, {"n": n, "filepaths": [f"{i}.txt" for i in range(num_shards)]}
@@ -3473,6 +3474,10 @@ def test_iterable_dataset_skip_or_take_after_split_by_node(method, after_split_b
             list(true_distributed_dataset)[count:] if method == "skip" else list(true_distributed_dataset)[:count]
         )
         assert expected == list(distributed_dataset)
+        # DataLoader workers on the same node share its count.
+        ex_iterable = distributed_dataset._prepare_ex_iterable_for_iteration()
+        workers = [ex_iterable.shard_data_sources(2, i, contiguous=False) for i in range(2)]
+        assert sum(len(list(worker)) for worker in workers) == len(expected)
     else:
         distributed_dataset = distributed_dataset.skip(count) if method == "skip" else distributed_dataset.take(count)
         distributed_dataset = split_dataset_by_node(distributed_dataset, rank=rank, world_size=world_size)
@@ -3481,6 +3486,17 @@ def test_iterable_dataset_skip_or_take_after_split_by_node(method, after_split_b
             if method == "skip"
             else list(true_distributed_dataset)[: count // world_size]
         ) == len(list(distributed_dataset))
+
+
+def test_iterable_dataset_resume_after_node_split_order_changed():
+    dataset = IterableDataset.from_dict({"id": range(12)})
+    # Older checkpoints of a rank-local take() applied the split after take().
+    previous = split_dataset_by_node(dataset.take(5), rank=1, world_size=2)
+    next(iter(previous))
+    current = split_dataset_by_node(dataset, rank=1, world_size=2).take(5)
+    current.load_state_dict(previous.state_dict())
+    with pytest.raises(ValueError, match="restart.*epoch"):
+        next(iter(current))
 
 
 def test_iterable_dataset_add_column(dataset_with_several_columns: IterableDataset):
